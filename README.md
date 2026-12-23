@@ -48,17 +48,25 @@ LegONet/
 │       └── uux_block/
 │           └── checkpoint.pt    # Pretrained H-block weights
 │
-└── case2_ns/                    # Case Study II: 2D Navier–Stokes
-    ├── laplace2d_block.py     # Train Laplacian E-block (Δu, diagonal)
-    ├── stream_block_train.py    # Train Poisson inversion block
-    ├── ns2d_vorticity_with_blocks.py  # Strang rollout and plots
-    └── checkpoints/
-        ├── laplace2d_diag/
-        │       ├── model_state.pt
-        │       └── config.json
-        └── poisson2d_diag/
-                ├── model_state.pt
-                └── config.json
+├── case2_ns/                    # Case Study II: 2D Navier-Stokes
+│   ├── laplace2d_block.py      # Train Laplacian E-block (Δu, diagonal)
+│   ├── stream_block_train.py   # Train Poisson inversion block
+│   ├── ns2d_vorticity_with_blocks.py  # Strang rollout and plots
+│   └── checkpoints/
+│       ├── laplace2d_diag/
+│       │   ├── model_state.pt
+│       │   └── config.json
+│       └── poisson2d_diag/
+│           ├── model_state.pt
+│           └── config.json
+│
+├── case3_swift_hohenberg/      # Case Study III: 3D Swift-Hohenberg
+│   ├── laplace3d_block.py      # Train 3D Laplacian block
+│   └── solve_swift_hohenberg.py  # Solver and plots
+│
+└── case4_effective_diffusion/  # Case Study IV: Effective Diffusion
+    ├── block.py                # Train the block
+    └── solve_effective_diffusion.py  # Solver and reference comparison
 ```
 
 ---
