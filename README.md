@@ -2,7 +2,7 @@
 
 [![Paper](https://img.shields.io/badge/paper-arXiv-red)](https://arxiv.org/abs/2603.07882)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 
 Official implementation for Case Studies I–IV of the paper:
 
@@ -357,11 +357,14 @@ The solver compares the learned potential with a finer-grid tabulated reference.
 If you find this work useful, please cite:
 
 ```bibtex
-@article{zhang2025legonet,
-  title={LegONet: Plug-and-Play Structure-Preserving Neural Operator Blocks for Compositional PDE Learning},
-  author={Zhang, Jiahao and Wang, Yueqi and Lin, Guang},
-  journal={arXiv preprint},
-  year={2025}
+@misc{zhang2026legonetplugandplaystructurepreservingneural,
+      title={LegONet: Plug-and-Play Structure-Preserving Neural Operator Blocks for Compositional PDE Learning}, 
+      author={Jiahao Zhang and Yueqi Wang and Guang Lin},
+      year={2026},
+      eprint={2603.07882},
+      archivePrefix={arXiv},
+      primaryClass={math.NA},
+      url={https://arxiv.org/abs/2603.07882}, 
 }
 ```
 
