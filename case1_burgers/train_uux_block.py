@@ -143,7 +143,7 @@ def sample_coefficients(batch_size: int, order: int, alpha: float,
     Sample from spectral-decay Gaussian prior µ_b:
         a_k ~ N(0, σ_k^2),  σ_k = 1 / (1 + k)^alpha
     """
-    k = torch.arange(1, order + 1, device=device, dtype=dtype)  # SI 2.1
+    k = torch.arange(order, device=device, dtype=dtype)  # zero-based mode index used in original training
     sigma = 1.0 / (1.0 + k) ** alpha
     z = torch.randn(batch_size, order, generator=gen, device=device, dtype=dtype)
     return z * sigma
