@@ -1,39 +1,12 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Case I, Fig. 4a-d: u_t = nu u_xx - u u_x on (-1,1), homogeneous Dirichlet data.
+
+A Strang step consists of Heun transport, Crank-Nicolson diffusion, then
+Heun transport (half/full/half). The two branches differ only in their
+block responses. Filter both states once at the end of each macro-step.
 """
-Rollout script for 1D viscous Burgers with Dirichlet boundaries (Case Study I).
-
-Equation:
-    u_t + u u_x = ν u_xx,   x ∈ (-1, 1),   u(±1, t) = 0
-
-Both a reference solver (using exact spectral operators) and a learned solver
-(using the pretrained E-block and H-block) are run from the same initial
-condition.  The difference isolates the contribution of block learning error.
-
-Solver design:
-  - Baseplate: Shen–Legendre Dirichlet, K=96 modes, Q=256 Gauss–Legendre nodes
-  - Strang splitting (symmetric, 2nd-order):
-
-        a^{n+1} = S_N(Δt/2) ∘ S_D(Δt) ∘ S_N(Δt/2) (a^n)
-
-    where:
-      S_N — transport half-step via Heun (explicit trapezoid, 2nd-order)
-      S_D — diffusion full-step via Crank–Nicolson (2nd-order)
-
-  - An optional 2/3 dealiasing filter is applied once per full Strang step.
-
-Block loading (from pretrained checkpoints):
-  - uxx block: provides K_denoised (the symmetrized learned stiffness matrix)
-  - uux block: provides HamiltonianNet h^θ; the transport update is
-                u → dh^θ/du(u) → project → apply J
-
-Outputs (saved to plots/burgers/):
-  - burgers_overlay_true_vs_learned.png   — reference (solid) vs learned (markers)
-  - burgers_residual_uL_minus_uT.png      — raw pointwise residual u_L - u_ref
-  - burgers_relative_error_uL_minus_uT.png — normalized pointwise error e(x)
-  - burgers_u_compare_final.png           — final-time comparison
-"""
-
+import argparse
+from pathlib import Path
 import math
 import os
 import random
@@ -146,15 +119,15 @@ def build_stiffness_matrix(phi_x: torch.Tensor, w: torch.Tensor) -> torch.Tensor
 
 def build_J_shen(x_grid: torch.Tensor, w_grid: torch.Tensor, order: int):
     """
-    Build J = -M^{-1} S representing ∂_x on the Shen trial space.
-    S_ij = ⟨φ'_i, φ_j⟩_{L^2}.
-    Returns J, M, S, phi, phi_x.
+    S_ij = <phi'_i, phi_j>. The returned matrix acts on projected flux
+    coefficients. With g_a = M^{-1} grad_a H the complete map is
+    M^{-1} S M^{-1} grad_a H. Integration by parts gives -d_x(g).
     """
     phi, phi_x = shen_basis_and_deriv(x_grid, order)
     w = w_grid.view(1, -1)
     M = (phi * w) @ phi.T
     S = (phi_x * w) @ phi.T
-    J = -torch.linalg.solve(M, S)
+    J = torch.linalg.solve(M, S)
     return J, M, S, phi, phi_x
 
 
@@ -207,14 +180,14 @@ class HamiltonianNet(nn.Module):
 
 def uux_block_from_f(H_net: nn.Module, a_u: torch.Tensor, J: torch.Tensor,
                       phi: torch.Tensor, w_grid: torch.Tensor,
-                      M: torch.Tensor) -> torch.Tensor:
+                      M: torch.Tensor, project=None) -> torch.Tensor:
     """
     Evaluate the learned transport vector field F^θ_uux(a):
 
         u   = Φ a                         (reconstruct physical field)
         g   = dh^θ/du(u)                  (pointwise density derivative)
         g_a = P_b[g]                      (project back to coefficient space)
-        F^θ_uux = g_a @ J^T               (apply skew-symmetric structure op)
+        F = g_a @ J.T, with J = M^{-1} S on the projected flux.
 
     Autograd is force-enabled to compute dh^θ/du.
     """
@@ -223,7 +196,7 @@ def uux_block_from_f(H_net: nn.Module, a_u: torch.Tensor, J: torch.Tensor,
         u_req = u_grid.detach().requires_grad_(True)
         f = H_net(u_req)
         g = torch.autograd.grad(f.sum(), u_req, create_graph=False)[0]
-    g_a = u_to_a(g.detach(), phi, w_grid, M=M)
+    g_a = project @ g.detach() if project is not None else u_to_a(g.detach(), phi, w_grid, M=M)
     return g_a @ J.T
 
 
@@ -270,10 +243,10 @@ def diffusion_step_cn(a: torch.Tensor, eps: float, dt: float,
                        K_op: torch.Tensor) -> torch.Tensor:
     """
     Crank–Nicolson step for the isolated diffusion sub-dynamics:
-        a_t = -ε K a
+        a_t = -ε M^{-1} K a
 
     Solves the linear system:
-        (I + (Δt/2) ε K) a^{n+1} = (I - (Δt/2) ε K) a^n
+        (I + (Δt/2) ε K_op) a^{n+1} = (I - (Δt/2) ε K_op) a^n, K_op=M^{-1}K.
 
     Second-order accurate in time, unconditionally stable for all Δt.
     """
@@ -291,7 +264,7 @@ def burgers_strang(a0: torch.Tensor, eps: float, dt: float, n_steps: int,
                    filter_each_substep: bool = False) -> torch.Tensor:
     """
     Advance the Burgers equation in coefficient space using the symmetric
-    Strang macro-step (Eq. 14):
+    Strang macro-step:
 
         a^{n+1} = S_N(Δt/2) ∘ S_D(Δt) ∘ S_N(Δt/2) (a^n)
 
@@ -304,7 +277,7 @@ def burgers_strang(a0: torch.Tensor, eps: float, dt: float, n_steps: int,
     dt              : time step Δt
     n_steps         : number of macro steps
     nl_term_fn      : callable a -> F(a), the nonlinear (transport) vector field
-    K_op            : diffusion operator matrix (K or M^{-1}K depending on form)
+    K_op            : mass-weighted operator M^{-1} K
     mode_mask       : optional 2/3 dealiasing mask, shape (K,)
     stop_on_nan     : halt and fill remaining history with NaN on divergence
     filter_each_substep : if True, apply dealiasing after each substep (more
@@ -320,6 +293,9 @@ def burgers_strang(a0: torch.Tensor, eps: float, dt: float, n_steps: int,
     a_hist[0] = a
 
     half = 0.5 * dt
+    # The Crank-Nicolson matrix is constant throughout a rollout.
+    eye = torch.eye(dim, dtype=a.dtype, device=a.device)
+    cn = torch.linalg.solve(eye + half * eps * K_op, eye - half * eps * K_op)
     for n in range(1, n_steps + 1):
         # Transport half-step (Heun)
         a = nonlinear_step_heun(a, half, nl_term_fn)
@@ -327,7 +303,7 @@ def burgers_strang(a0: torch.Tensor, eps: float, dt: float, n_steps: int,
             a = apply_mode_filter(a, mode_mask)
 
         # Diffusion full step (Crank–Nicolson)
-        a = diffusion_step_cn(a, eps, dt, K_op)
+        a = cn @ a
         if mode_mask is not None and filter_each_substep:
             a = apply_mode_filter(a, mode_mask)
 
@@ -338,7 +314,7 @@ def burgers_strang(a0: torch.Tensor, eps: float, dt: float, n_steps: int,
         if mode_mask is not None and (not filter_each_substep):
             a = apply_mode_filter(a, mode_mask)
 
-        if stop_on_nan and (not torch.isfinite(a).all()):
+        if stop_on_nan and (n % 500 == 0 or n == n_steps) and not torch.isfinite(a).all():
             print(f"[WARN] Non-finite coefficients detected at step {n}. Halting integration.")
             a_hist[n:] = float("nan")
             break
@@ -453,17 +429,14 @@ def plot_residual_only(
 
 def plot_relative_error_only(
     a_true_hist: torch.Tensor, a_learned_hist: torch.Tensor,
-    phi: torch.Tensor, x_grid: torch.Tensor, steps: list,
+    phi: torch.Tensor, x_grid: torch.Tensor, w_grid: torch.Tensor, steps: list,
     title: str, outpath: str, pad: float = 1.15, cut: int = 15,
     eps_rel: float = 1e-12,
 ) -> None:
     """
     Plot the normalized pointwise error profile e(x) at selected steps:
 
-        e(x_q) = (u_L(x_q) - u_ref(x_q)) / (||u_ref||_{2} + ε)
-
-    This is the signed profile defined in Eq. (4) of the paper.  Its L^2 norm
-    equals the weighted relative L^2 error up to a constant factor.
+        e(x_q) = (u_L(x_q) - u_ref(x_q)) / ||u_ref||_{w,2}.
     """
     x = x_grid.detach().cpu()
     xx = x[cut:-cut] if cut > 0 else x
@@ -475,10 +448,9 @@ def plot_relative_error_only(
         uT = a_to_u(a_true_hist[s], phi).detach().cpu()
         uL = a_to_u(a_learned_hist[s], phi).detach().cpu()
 
+        denom = torch.sqrt(w_grid.cpu() @ uT.square()).clamp_min(eps_rel)
         uT = uT[cut:-cut] if cut > 0 else uT
         uL = uL[cut:-cut] if cut > 0 else uL
-
-        denom = torch.linalg.norm(uT) + eps_rel
         e = (uL - uT) / denom
         E_list.append((s, e))
         e_abs_max = max(e_abs_max, float(e.abs().max().item()))
@@ -503,7 +475,7 @@ def plot_relative_error_only(
 
 def plot_u_compare(a_hist_learned: torch.Tensor, a_hist_true: torch.Tensor,
                    phi: torch.Tensor, x_grid: torch.Tensor, step_req: int,
-                   cut: int, outpath: str) -> None:
+                   cut: int, outpath: str, w_grid: torch.Tensor) -> None:
     """Final-time comparison: reference (solid) vs learned (dashed)."""
     last_true = last_finite_step(a_hist_true)
     last_learn = last_finite_step(a_hist_learned)
@@ -513,12 +485,10 @@ def plot_u_compare(a_hist_learned: torch.Tensor, a_hist_true: torch.Tensor,
     uT = a_to_u(a_hist_true[used_step], phi).detach().cpu()
     x = x_grid.detach().cpu()
 
+    w = w_grid.detach().cpu()
+    rel = torch.sqrt((w @ (uL - uT).square()) / (w @ uT.square()).clamp_min(1e-30)).item()
     if cut > 0:
-        uL = uL[cut:-cut]
-        uT = uT[cut:-cut]
-        x = x[cut:-cut]
-
-    rel = (torch.norm(uL - uT) / (torch.norm(uT) + 1e-12)).item()
+        uL, uT, x = uL[cut:-cut], uT[cut:-cut], x[cut:-cut]
 
     plt.figure(figsize=FIGSIZE_SQ)
     plt.plot(x.numpy(), uT.numpy(), "k-", lw=2, label="reference (spectral)")
@@ -538,19 +508,27 @@ def plot_u_compare(a_hist_learned: torch.Tensor, a_hist_true: torch.Tensor,
 # ============================================================
 
 def main():
-    # ---- PDE and integration parameters ----
-    eps = 0.03           # viscosity ν
-    T_final = 1.0        # final time T
-    n_steps = 100000     # number of Strang macro steps (Δt = T/n_steps = 1e-5)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--comparison", action="store_true",
+                        help="Fig. 4e,f: first baseline field, 200 steps at dt=1e-3")
+    parser.add_argument("--steps", type=int, help="Shorten the run at fixed step size")
+    parser.add_argument("--checkpoints", type=Path, default=Path(__file__).resolve().parent / "checkpoints")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.steps is None:
+        args.steps = 200 if args.comparison else 100000
+    if args.output is None:
+        args.output = Path("plots/burgers_comparison" if args.comparison else "plots/burgers")
+    if args.steps < 4:
+        parser.error("Use at least 4 steps to obtain five distinct snapshots.")
+    eps = 0.03
+    n_steps = args.steps
+    dt = 1e-3 if args.comparison else 1e-5
+    T_final = n_steps * dt
 
     use_filter_23 = True         # apply 2/3 dealiasing filter
     filter_frac = 2 / 3          # fraction of modes to retain
     filter_each_substep = False  # False: filter once per full step (recommended)
-
-    # How K_op is formed from the learned stiffness K_denoised:
-    # "notebook"  => use K directly (i.e., the ODE is a_t = -ε K a)
-    # "strong"    => use M^{-1} K (i.e., the ODE is a_t = -ε M^{-1} K a)
-    diffusion_form = "notebook"
 
     # Scale the initial condition so max|u0| = 1/scale_factor
     scale_factor = 3.0
@@ -568,12 +546,12 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float64
 
-    plot_dir = os.path.join("plots", "burgers")
+    plot_dir = args.output
     ensure_dir(plot_dir)
 
     # ---- Load uxx checkpoint (provides K_denoised) ----
     uxx_ckpt = torch.load(
-        os.path.join("models", "uxx_block", "checkpoint.pt"), map_location="cpu"
+        args.checkpoints / "uxx_block" / "checkpoint.pt", map_location="cpu", weights_only=True
     )
     order = int(uxx_ckpt["order"])
     n_points = int(uxx_ckpt["n_points"])
@@ -581,7 +559,7 @@ def main():
 
     # ---- Load uux checkpoint (provides HamiltonianNet weights) ----
     uux_ckpt = torch.load(
-        os.path.join("models", "uux_block", "checkpoint.pt"), map_location="cpu"
+        args.checkpoints / "uux_block" / "checkpoint.pt", map_location="cpu", weights_only=True
     )
     arch_uux = uux_ckpt["arch"]
     H_net = HamiltonianNet(
@@ -597,23 +575,21 @@ def main():
     J, M, S, phi, phi_x = build_J_shen(x_grid, w_grid, order)
     K_exact_stiff = build_stiffness_matrix(phi_x, w_grid)
 
-    # Select diffusion operator form
-    if diffusion_form.lower() == "notebook":
-        K_true = K_exact_stiff
-        K_learn = K_denoised
-    elif diffusion_form.lower() == "strong":
-        K_true = torch.linalg.solve(M, K_exact_stiff)
-        K_learn = torch.linalg.solve(M, K_denoised)
-    else:
-        raise ValueError("diffusion_form must be 'notebook' or 'strong'.")
-
-    # ---- Time step ----
-    dt = T_final / float(n_steps)
+    # K_denoised is extracted from the trained energy gradient once.
+    K_true = torch.linalg.solve(M, K_exact_stiff)
+    K_learn = torch.linalg.solve(M, K_denoised)
+    project = torch.linalg.solve(M, phi * w_grid)
+    # Projecting a quadratic flux must give the sign of -u u_x.
+    coeff = torch.zeros_like(M[0])
+    coeff[:3] = coeff.new_tensor([0.3, -0.1, 0.2])
+    u = coeff @ phi
+    torch.testing.assert_close(J @ (project @ (0.5 * u.square())),
+                               project @ (-u * (coeff @ phi_x)), rtol=1e-8, atol=1e-9)
     print(
         f"[INFO] order={order}, Q={n_points}, ν={eps}, T={T_final}, "
         f"n_steps={n_steps}, Δt={dt:.3e}"
     )
-    print(f"[INFO] diffusion_form={diffusion_form}, dealiasing={use_filter_23}")
+    print(f"[INFO] diffusion=M^(-1)K, dealiasing={use_filter_23}")
     print(f"[INFO] Strang: N(Δt/2) → D(Δt) → N(Δt/2), filter_each_substep={filter_each_substep}")
 
     # ---- 2/3 dealiasing mask ----
@@ -632,6 +608,9 @@ def main():
     scale = scale_factor * u0.abs().max()
     u0_scaled = u0 / (scale + 1e-16)
     a0 = u_to_a(u0_scaled, phi, w_grid, M=M)
+    # Baseline trajectories are initialized in the filtered subspace.
+    if args.comparison:
+        a0 = a0 * mode_mask
     print(f"[INFO] max|u0_scaled| = {u0_scaled.abs().max().item():.4f}")
 
     # ---- Nonlinear (transport) vector fields ----
@@ -640,12 +619,11 @@ def main():
         """Reference transport: F^ref_uux(a) = P_b[0.5 u^2] @ J^T."""
         u = a @ phi
         g = 0.5 * u * u
-        g_a = u_to_a(g, phi, w_grid, M=M)
-        return g_a @ J.T
+        return J @ (project @ g)
 
     def nl_learned(a: torch.Tensor) -> torch.Tensor:
         """Learned transport: F^θ_uux(a) using HamiltonianNet."""
-        return uux_block_from_f(H_net, a, J, phi, w_grid, M)
+        return uux_block_from_f(H_net, a, J, phi, w_grid, M, project)
 
     # ---- Run Strang rollouts ----
     print("[INFO] Running reference rollout ...")
@@ -667,7 +645,25 @@ def main():
     last_true = last_finite_step(a_true)
     last_learn = last_finite_step(a_learned)
     print(f"[INFO] Last finite step — reference: {last_true}, learned: {last_learn}")
-
+    if min(last_true, last_learn) != n_steps:
+        raise FloatingPointError("Non-finite Burgers rollout")
+    # Weight the entire grid, independent of cropping for display.
+    diff = a_learned - a_true
+    rel = torch.sqrt(((diff @ M) * diff).sum(1).clamp_min(0) /
+                     ((a_true @ M) * a_true).sum(1).clamp_min(1e-30))
+    print(f"weighted relative L2: mean={rel.mean().item():.8g}, final={rel[-1].item():.8g}, max={rel.max().item():.8g}")
+    results = {"t": np.arange(n_steps+1)*dt, "relative_l2": rel.cpu().numpy()}
+    if args.comparison:
+        # Also record the figure's interior diagnostic separately from the full-grid metric.
+        interior = slice(15, -15)
+        wt = w_grid[interior]
+        ref, pred = (a_true @ phi)[:, interior], (a_learned @ phi)[:, interior]
+        energy = lambda u: 0.5 * (wt * u.square()).sum(1)
+        rel_fig = torch.sqrt(energy(pred - ref) / energy(ref).clamp_min(1e-30))
+        results.update(relative_l2_interior=rel_fig.cpu().numpy(),
+                       energy_reference=energy(ref).cpu().numpy(), energy_learned=energy(pred).cpu().numpy())
+        print(f"comparison mean (interior) = {100 * rel_fig.mean().item():.6f}%")
+    np.savez(plot_dir / "errors.npz", **results)
     # Clamp snapshot steps to the finite range
     steps_plot = [int(min(s, last_true, last_learn)) for s in steps_req]
 
@@ -690,7 +686,7 @@ def main():
 
     plot_relative_error_only(
         a_true_hist=a_true, a_learned_hist=a_learned,
-        phi=phi, x_grid=x_grid, steps=steps_plot,
+        phi=phi, x_grid=x_grid, w_grid=w_grid, steps=steps_plot,
         title="Normalized pointwise error",
         outpath=os.path.join(plot_dir, "burgers_relative_error_uL_minus_uT.png"),
         pad=1.15, cut=cut_plot,
@@ -699,7 +695,7 @@ def main():
     plot_u_compare(
         a_hist_learned=a_learned, a_hist_true=a_true,
         phi=phi, x_grid=x_grid, step_req=n_steps,
-        cut=cut_plot,
+        cut=cut_plot, w_grid=w_grid,
         outpath=os.path.join(plot_dir, "burgers_u_compare_final.png"),
     )
 

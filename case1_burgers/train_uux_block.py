@@ -1,38 +1,9 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Case I: fit the Shen projection of u^2/2 with a density derivative.
+
+Three GELU hidden layers, width 64. The output layer is counted in depth.
+For g = h'(u), the coefficients of the projected flux are M^{-1} grad H.
+Applying M^{-1} S to these coefficients implements negative transport.
 """
-Training script for the transport (u u_x) H-block on the 1D Dirichlet (Shen–Legendre) baseplate.
-
-PDE mechanism being learned:
-    a_t = F^θ_uux(a) ≈ F^ref_uux(a) = P_b[ u u_x ]
-
-Block parameterization (H-block, conservative):
-    F^θ_uux(a) = J ∇_a H^{a,θ}(a)
-
-where J = -M^{-1} S is the fixed skew-symmetric structure operator representing ∂_x
-on the Shen space (S_ij = ⟨φ'_i, φ_j⟩), and H^{a,θ}: R^K → R is a scalar Hamiltonian
-generator of the form:
-
-    H^{a,θ}(a) = ∫_{-1}^{1} h^θ(u(x)) dx,   u(x) = Σ_k a_k φ_k(x)
-
-The density network h^θ: R → R is trained so that dh^θ/du ≈ 0.5 u, which makes
-the Hamiltonian ≈ ∫ 0.5 u^2 dx and the resulting vector field reproduce u u_x:
-
-    J ∇_a H = J P_b[ dh^θ/du(u) ] ≈ J P_b[ 0.5 u^2 ] = P_b[ u u_x ]
-
-This construction guarantees dH/dt = 0 along any trajectory of the isolated
-sub-dynamics (Property 4 of the paper).
-
-Training objective (instantaneous operator matching, Eq. 11):
-    min_{h^θ}  E_{a ~ µ_b} [ ∫ (dh^θ/du(u(x)) - g(x))^2 dx ]
-where g = P_V[ 0.5 u^2 ] is the L^2 projection of the quadratic density.
-
-Outputs:
-    models/uux_block/checkpoint.pt  — model weights
-    models/uux_block/config.json    — architecture and hyperparameter record
-    plots/uux_block/                — training curve and operator comparison plot
-"""
-
 import os
 import json
 import math
@@ -144,38 +115,21 @@ def a_to_u(a: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
 
 
 def build_J_shen(x_grid: torch.Tensor, w_grid: torch.Tensor, order: int):
-    """
-    Build the skew-symmetric structure operator J = -M^{-1} S representing ∂_x
-    on the Shen trial space:
-        J_ij = -[M^{-1} S]_ij,   S_ij = ⟨φ'_i, φ_j⟩_{L^2}
-
-    The operator J is skew-adjoint with respect to the M inner product:
-        (M J)^T = -(M J),   i.e.  J^T M = -M J
-
-    This ensures H-block trajectories conserve the Hamiltonian H^{a,θ}.
-
-    Returns J, M, S, phi, phi_x (all as tensors).
-    """
+    """Return M^{-1} S acting on the projected flux, and the Shen matrices."""
     phi, phi_x = shen_basis_and_deriv(x_grid, order)
     w = w_grid.view(1, -1)
     M = (phi * w) @ phi.T
     S = (phi_x * w) @ phi.T
-    J = -torch.linalg.solve(M, S)
+    J = torch.linalg.solve(M, S)
     return J, M, S, phi, phi_x
 
 
 @torch.no_grad()
 def verify_J_hamiltonian(J: torch.Tensor, M: torch.Tensor) -> None:
-    """
-    Verify that J is skew-adjoint with respect to M:
-        ||M J + (M J)^T|| / ||M J|| ≈ 0
-
-    This is a necessary condition for the H-block to conserve its Hamiltonian.
-    """
-    MJ = M @ J
-    skew = MJ + MJ.T
-    rel = torch.norm(skew) / (torch.norm(MJ) + 1e-16)
-    print(f"[J check] rel skew-adjoint error = {rel.item():.3e}")
+    """Check the complete matrix on the Euclidean Hamiltonian gradient."""
+    full = torch.linalg.solve(M.T, J.T).T
+    rel = torch.linalg.norm(full + full.T) / torch.linalg.norm(full)
+    print(f"[J check] relative skew residual of M^(-1) S M^(-1) = {rel.item():.3e}")
 
 
 # ============================================================
@@ -189,7 +143,7 @@ def sample_coefficients(batch_size: int, order: int, alpha: float,
     Sample from spectral-decay Gaussian prior µ_b:
         a_k ~ N(0, σ_k^2),  σ_k = 1 / (1 + k)^alpha
     """
-    k = torch.arange(order, device=device, dtype=dtype)
+    k = torch.arange(1, order + 1, device=device, dtype=dtype)  # SI 2.1
     sigma = 1.0 / (1.0 + k) ** alpha
     z = torch.randn(batch_size, order, generator=gen, device=device, dtype=dtype)
     return z * sigma
@@ -203,8 +157,7 @@ def build_uux_true_weak_loop(a_u: torch.Tensor, phi: torch.Tensor,
         g^(n) = P_V[ 0.5 (u^(n))^2 ]   (L^2 projection of the density)
         F^ref_uux(a^(n)) = g^(n) @ J^T
 
-    The density g = 0.5 u^2 comes from the quadratic Hamiltonian H = ∫ 0.5 u^2 dx,
-    so that J ∇_a H = J P_V[u] = J P_V[dH/du].
+    Integrating the flux density derivative u^2/2 gives the cubic density u^3/6.
 
     Returns tensor of shape (N, K).
     """
@@ -228,11 +181,8 @@ class HamiltonianNet(nn.Module):
 
         H^{a,θ}(a) = ∫_{-1}^{1} h^θ(u(x)) dx
 
-    The vector field is recovered as:
-        F^θ_uux(a) = J ∇_a H^{a,θ}(a) = J P_b[ dh^θ/du(u) ]
-
-    Training drives dh^θ/du → 0.5 u pointwise, making H ≈ ∫ 0.5 u^2 dx
-    and F^θ_uux ≈ P_b[ u u_x ] (since J P_b[ u ] = P_b[ ∂_x(0.5 u^2) / u ] = P_b[u u_x]).
+    The projected derivative of h approximates the projected flux u^2/2.
+    Multiplication by M^{-1} S yields the coefficients for -u u_x.
     """
 
     def __init__(self, width: int = 64, depth: int = 4, act: str = "gelu"):
@@ -261,12 +211,7 @@ class HamiltonianNet(nn.Module):
 def uux_loss(H_net: nn.Module, a_u: torch.Tensor, a_g_true: torch.Tensor,
              phi: torch.Tensor, w_grid: torch.Tensor) -> torch.Tensor:
     """
-    Operator-matching loss for the transport H-block (Eq. 12):
-
-        L(h^θ) = ∫ (dh^θ/du(u(x)) - g_true(x))^2 dx
-               ≈ Σ_q w_q (dh^θ/du(u(x_q)) - g_true(x_q))^2
-
-    where g_true(x) = Φ a_g_true (the reference density in physical space).
+    Match the reconstructed projected flux in the quadrature norm.
     The gradient dh^θ/du is computed via autograd through H_net.
     """
     u_grid = a_to_u(a_u, phi)          # (B, Q)
@@ -419,6 +364,12 @@ def plot_uux_operator_compare(trained_H: nn.Module, a_u_test: torch.Tensor,
 # ============================================================
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--n_train", type=int, default=20000)
+    parser.add_argument("--n_test", type=int, default=2000)
+    parser.add_argument("--num_epochs", type=int, default=100)
+    args = parser.parse_args()
     set_seed(1234)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -430,8 +381,8 @@ def main():
     alpha = 0.5
 
     # --- Dataset sizes ---
-    n_train = 20000
-    n_test = 2000
+    n_train = args.n_train
+    n_test = args.n_test
 
     # --- H-block architecture: pointwise density network h^θ: R → R ---
     width = 64
@@ -442,7 +393,7 @@ def main():
     lr = 1e-4
     weight_decay = 1e-4
     batch_size = 128
-    num_epochs = 100
+    num_epochs = args.num_epochs
 
     model_dir = os.path.join("models", "uux_block")
     plot_dir = os.path.join("plots", "uux_block")

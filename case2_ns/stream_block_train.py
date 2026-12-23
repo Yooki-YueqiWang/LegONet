@@ -1,29 +1,10 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Train the Fourier Poisson block, with zero mean for the streamfunction.
 
+SI 2.1 uses alpha=0.5. Use --alpha 0 to repeat the prior recorded in
+the original archived Poisson checkpoint. The solver reads each model's
+actual config.json.
 """
-Poisson inverse / streamfunction Hamiltonian block on 2D periodic Fourier grid.
-
-Goal:
-    -Δ ψ = ω   on T^2
-Fourier:
-    ψ̂(k) = ω̂(k) / |k|^2   for k != 0,   ψ̂(0)=0
-
-We train a diagonal Hamiltonian/EnergyNet:
-    Hθ(a) = 0.5 * sum_i c_i * a_i^2
-so that
-    ∇_a Hθ(a_ω) ≈ a_ψ
-i.e. learn c_i ≈ 1/|k|^2 in real-packed Fourier coordinates.
-
-This file includes:
-    - train / eval / save_fixed
-    - verify: coefficient error, grid error, velocity error, weights error, plots
-
-PowerShell examples:
-  python .\\stream_block_train.py --mode train --model diag --N 64 --Kmax 21 --epochs 200 --use_double
-  python .\\stream_block_train.py --mode eval  --model diag --model_dir runs_poisson2d\\poisson2d_diag --N 64 --Kmax 21 --use_double --verify --n_verify 512
-"""
-
 from __future__ import annotations
 import argparse, copy, json, math, os, random, time
 from dataclasses import dataclass
@@ -584,13 +565,8 @@ def train(args) -> str:
         save_run(run_dir, model, cfg, history)
         return run_dir
 
-    # ---- diag hyperparam fix (match your Laplace2D style) ----
     lr = float(args.lr)
     weight_decay = float(args.weight_decay)
-    if lr < 1e-2:
-        lr = 5e-2
-    weight_decay = 0.0
-    print(f"[TRAIN][diag] using lr={lr:.3e}, weight_decay={weight_decay:.1e}, init_scale={args.diag_init_scale}")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=args.step_size, gamma=args.gamma)
@@ -657,6 +633,10 @@ def train(args) -> str:
     os.makedirs(run_dir, exist_ok=True)
 
     cfg: Dict[str, Any] = {
+        "optimizer": {"name": "AdamW", "lr": lr, "weight_decay": weight_decay,
+                      "step_size": args.step_size, "gamma": args.gamma},
+        "epochs": args.epochs, "batch_size": args.batch_size, "seed": args.seed,
+        "n_train": args.n_train, "n_test": args.n_test,
         "block": "Poisson2D_Streamfunction",
         "model": "diag",
         "fft_norm": FFT_NORM,
@@ -772,7 +752,7 @@ def build_parser():
 
     p.add_argument("--N", type=int, default=64)  #64 128
     p.add_argument("--Kmax", type=int, default=21)  #21 42
-    p.add_argument("--alpha", type=float, default=0.0, help="建议 Poisson 用 0.0（各模同方差）更好学")
+    p.add_argument("--alpha", type=float, default=0.5)
     p.add_argument("--amp", type=float, default=1.0)
     p.add_argument("--scale", type=float, default=-1.0)
 
@@ -785,8 +765,8 @@ def build_parser():
     p.add_argument("--use_double", action="store_true")
 
     p.add_argument("--epochs", type=int, default=200)
-    p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--weight_decay", type=float, default=1e-6)
+    p.add_argument("--lr", type=float, default=5e-2)
+    p.add_argument("--weight_decay", type=float, default=0.0)
     p.add_argument("--grad_clip", type=float, default=0.0)
     p.add_argument("--step_size", type=int, default=80)
     p.add_argument("--gamma", type=float, default=0.3)

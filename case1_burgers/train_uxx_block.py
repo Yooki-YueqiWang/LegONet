@@ -1,35 +1,9 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Train the 1D diffusion energy on weak stiffness targets (SI 2.2).
+
+Fit grad E(a) to K a. The strong response is -M^{-1} grad E(a).
+The checkpoint includes a symmetric least-squares matrix K_denoised
+fit to gradients of the trained network for implicit time integration.
 """
-Training script for the diffusion (u_xx) E-block on the 1D Dirichlet (Shen–Legendre) baseplate.
-
-PDE mechanism being learned:
-    a_t = F^θ_uxx(a) ≈ F^ref_uxx(a) = P_b[ u_xx ],   u = Σ a_k φ_k
-
-Block parameterization (E-block, dissipative):
-    F^θ_uxx(a) = -G ∇_a E^{a,θ}(a),   G = M^{-1}
-
-where E^{a,θ}: R^K → R is a scalar energy generator implemented as a small MLP,
-and M is the Shen–Legendre mass matrix. The negative gradient of E gives the
-vector field, which guarantees dE/dt ≤ 0 along any trajectory of the isolated
-sub-dynamics (Property 3 of the paper).
-
-In the Shen–Legendre basis the reference operator reduces to:
-    F^ref_uxx(a) = -M^{-1} K a,   (K_ij = ⟨φ'_i, φ'_j⟩)
-so the energy-gradient form automatically targets a quadratic energy with
-Hessian ≈ K (the spectral stiffness matrix).
-
-Training objective (instantaneous operator matching, Eq. 11):
-    min_θ  E_{a ~ µ_b} [ ||∇_a E^{a,θ}(a) + F^ref_uxx(a)||^2 ]
-
-where µ_b is a spectral-decay Gaussian prior on the Shen coefficient space.
-
-Outputs:
-    models/uxx_block/checkpoint.pt  — model weights and precomputed K matrices
-    models/uxx_block/config.json    — architecture and hyperparameter record
-    plots/uxx_block/                — training curve and operator comparison plot
-"""
-
 import os
 import json
 import math
@@ -197,20 +171,14 @@ def sample_coefficients(batch_size: int, order: int, alpha: float,
     This prior produces smooth random fields whose amplitude decays with mode index,
     matching the coefficient distribution of typical PDE solutions on the baseplate.
     """
-    k = torch.arange(order, device=device, dtype=dtype)
+    k = torch.arange(1, order + 1, device=device, dtype=dtype)  # SI 2.1
     sigma = 1.0 / (1.0 + k) ** alpha
     z = torch.randn(batch_size, order, generator=gen, device=device, dtype=dtype)
     return z * sigma
 
 
 def apply_uxx_operator(a_u: torch.Tensor, K: torch.Tensor) -> torch.Tensor:
-    """
-    Apply the reference diffusion operator in coefficient space:
-        F^ref_uxx(a) = -K a   (with the M^{-1} factor absorbed into K here)
-
-    K here is the full stiffness matrix K_ij = ⟨φ'_i, φ'_j⟩, which in the
-    Shen basis satisfies M^{-1} K a = -Pi_V[u_xx] for u = Φ a.
-    """
+    """Negative weak stiffness load. Apply M^{-1} for the coefficient response."""
     return -(a_u @ K.T)
 
 
@@ -289,15 +257,7 @@ def energy_and_grad(model: nn.Module, a: torch.Tensor, create_graph: bool = True
 
 def uxx_energy_loss(model: nn.Module, a_u: torch.Tensor,
                      a_uxx: torch.Tensor) -> torch.Tensor:
-    """
-    Operator-matching loss for the diffusion E-block (Eq. 12):
-
-        L(θ) = (1/M) Σ_m || ∇_a E^{a,θ}(a^(m)) - F^ref_uxx(a^(m)) ||^2
-             = (1/M) Σ_m || ∇_a E^{a,θ}(a^(m)) + a_uxx^(m) ||^2
-
-    The sign convention follows from F^θ_uxx = -∇_a E, so the residual is
-    (∇E - (-a_uxx)) = (∇E + a_uxx).
-    """
+    """Mean squared error on the weak load with a_uxx = -K a."""
     _, gradE = energy_and_grad(model, a_u, create_graph=True)
     return ((gradE + a_uxx) ** 2).mean()
 
@@ -305,15 +265,7 @@ def uxx_energy_loss(model: nn.Module, a_u: torch.Tensor,
 @torch.no_grad()
 def evaluate_uxx_energy(model: nn.Module, loader: DataLoader,
                          device: torch.device):
-    """
-    Evaluate average operator-matching loss and weighted relative L^2 error
-    on a held-out dataset.
-
-    Returns
-    -------
-    avg_loss : float
-    rel_err  : float — ||F^θ - F^ref|| / ||F^ref||
-    """
+    """Mean loss and relative norm of the weak load residual."""
     model.eval()
     total_loss, total_num = 0.0, 0
     num_res2, num_true2 = 0.0, 0.0
@@ -370,7 +322,7 @@ def denoise_K_from_energy(model: nn.Module, order: int, n_samples: int,
 
     The result is symmetrized as (K_ls + K_ls^T) / 2 to enforce the expected
     symmetry of the stiffness matrix.  This denoised K is used as the learned
-    diffusion operator during rollout.
+    stiffness matrix in the implicit diffusion step.
     """
     model.eval()
     gen = torch.Generator(device=device)
@@ -400,10 +352,7 @@ def denoise_K_from_energy(model: nn.Module, order: int, n_samples: int,
 
 
 def learned_uxx(model: nn.Module, a: torch.Tensor) -> torch.Tensor:
-    """
-    Evaluate the learned diffusion vector field F^θ_uxx(a) = -∇_a E^{a,θ}(a)
-    for a single coefficient vector a of shape (K,).
-    """
+    """Return the negative weak gradient for a single coefficient state."""
     model.eval()
     a_b = a.unsqueeze(0)
     _, gradE = energy_and_grad(model, a_b, create_graph=False)
@@ -448,8 +397,9 @@ def plot_uxx_operator_compare(model: nn.Module, a_u_test: torch.Tensor,
     Returns the weighted relative L^2 error on the trimmed domain.
     """
     a0 = a_u_test[idx]
-    a_uxx_true = -(a0 @ K_exact.T)
-    a_uxx_pred = learned_uxx(model, a0)
+    M = build_mass_matrix(phi, w_grid)
+    a_uxx_true = torch.linalg.solve(M, -(a0 @ K_exact.T))
+    a_uxx_pred = torch.linalg.solve(M, learned_uxx(model, a0))
 
     uxx_true = a_to_u(a_uxx_true, phi).detach().cpu()
     uxx_pred = a_to_u(a_uxx_pred, phi).detach().cpu()
@@ -494,6 +444,12 @@ def plot_uxx_operator_compare(model: nn.Module, a_u_test: torch.Tensor,
 # ============================================================
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--n_train", type=int, default=20000)
+    parser.add_argument("--n_test", type=int, default=2000)
+    parser.add_argument("--num_epochs", type=int, default=200)
+    args = parser.parse_args()
     set_seed(1234)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -505,16 +461,16 @@ def main():
     alpha = 0.5      # spectral decay exponent for training prior µ_b
 
     # --- Dataset sizes ---
-    n_train = 20000
-    n_test = 2000
+    n_train = args.n_train
+    n_test = args.n_test
 
     # --- E-block architecture ---
     num_layers = 4
-    hidden_dim = 256   # wider than paper default (128) for better coverage
+    hidden_dim = 256
 
     # --- Optimizer and scheduler ---
     batch_size = 128
-    num_epochs = 200
+    num_epochs = args.num_epochs
     lr = 1e-3
 
     model_dir = os.path.join("models", "uxx_block")

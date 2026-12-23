@@ -1,87 +1,9 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Case II, full rollout on the unit torus. Vorticity data are periodic.
+One time step = diffusion and forcing for dt/2, Heun advection for dt,
+then diffusion and forcing for dt/2. The learned branch uses the
+pretrained Laplacian and Poisson blocks. Advection is pseudospectral.
 """
-Rollout script for 2D forced incompressible Navier–Stokes in vorticity form (Case Study II).
-
-Equation on the unit torus [0,1)^2 (matching FNO paper, Appendix A.3.3):
-    ω_t + u · ∇ω = ν Δω + f(x,y),   ∇ · u = 0
-    u = (ψ_y, -ψ_x),   -Δψ = ω
-
-Forcing:  f(x,y) = 0.1 (sin(2π(x+y)) + cos(2π(x+y)))
-Initial condition: ω_0 ~ N(0, 7^{3/2} (-Δ + 49I)^{-2.5})  (FNO Gaussian measure)
-
-Baseplate: 2D periodic Fourier, N=64, K_cut=21, 2/3 dealiasing.
-
-Strang macro-step (symmetric, 2nd-order):
-    ω^{n+1} = L(Δt/2) ∘ N(Δt) ∘ L(Δt/2) (ω^n)
-
-where:
-    L — linear step: exact solution of ω_t = ν Δω + f in Fourier space
-        (d/dt ω̂_k = -ν kfac² |k|² ω̂_k + f̂_k => ω̂_k(t) = e^{-ν kfac² |k|² t} ω̂_k(0) + ...)
-    N — nonlinear step: pure advection ω_t + u · ∇ω = 0 using RK2/Heun
-
-Both a reference trajectory (exact operators) and a learned trajectory (learned
-blocks) are advanced simultaneously from the same initial condition.
-
-Two modes of comparison:
-    (A) Reference: exact Poisson inversion + exact Laplacian eigenvalues
-    (B) Learned:   Poisson block from runs_poisson2d/ + Laplacian block from runs_laplace2d/
-
-The coefficient state is stored in the real Fourier packing (RealFourierIndex),
-which represents a real-valued field by keeping one element from each complex
-conjugate pair and stacking real/imaginary parts of non-self-conjugate modes.
-Self-conjugate modes (k = 0, Nyquist) are stored as real scalars.
-
-Outputs (saved to runs_ns2d_vort/<run_name>_<timestamp>/):
-    config.json                      — complete run configuration
-    history.npz                      — relative error array over all steps
-    omega_step00000_compare.png      — 3x1: learned / reference / error at step 0
-    omega_steps_compare_grid.png     — 3xK: learned / reference / error at K later steps
-    error_curve_omega.png            — relative L^2 error vs time
-
-Key command-line flags (run with --help for full list):
-    --N, --Kmax          grid resolution and mode cap
-    --nu, --dt, --n_steps  PDE parameters
-    --laplace_model      diag | mlp | fixed
-    --laplace_model_dir  path to Laplace block (auto-selects latest if empty)
-    --poisson_model      diag | fixed
-    --poisson_model_dir  path to Poisson block (auto-selects latest if empty)
-    --use_double         use float64 (recommended for long rollouts)
-"""
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
-"""
-2D forced incompressible Navier–Stokes (vorticity-streamfunction) on the UNIT TORUS (0,1)^2,
-matching FNO (ICLR 2021) Appendix A.3.3:
-
-    w_t + u·∇w = ν Δw + f(x),   div u = 0,
-    u = (ψ_y, -ψ_x),            -Δψ = w.
-
-Now integrated with Strang splitting:
-    L:  w_t = ν Δw + f     (exact-in-Fourier linear flow)
-    N:  w_t + u·∇w = 0     (pseudo-spectral, RK2)
-
-Strang macro-step:
-    w^{n+1} = L(dt/2) ∘ N(dt) ∘ L(dt/2)  (applied separately to reference and learned).
-
-Comparison:
-  (A) TRUE pseudo-spectral (exact Poisson inversion + exact linear L flow)
-  (B) LEARNED using saved blocks:
-        - Poisson2D_Streamfunction: (-Δ)^{-1} (in packed real Fourier coords)
-        - Laplace2D: approximates k^2 (in packed real Fourier coords) => used for exact linear L flow
-
-Dealiasing: 2/3 law + Kmax cap.
-
-Outputs:
-  runs_ns2d_vort/<run_name_YYYYmmdd-HHMMSS>/
-    config.json
-    history.npz
-    omega_step00000_compare.png                  (step=0 single)
-    omega_steps_compare_grid.png                 (4 later steps in one grid)
-    error_curve_omega.png                        (relative error curve)
-"""
-
 from __future__ import annotations
 import os, json, math, time, glob, argparse, random
 from dataclasses import dataclass
@@ -361,7 +283,7 @@ def load_laplace_block(model_dir: str, device: torch.device, dtype: torch.dtype,
     else:
         raise ValueError("unknown laplace model_type")
     model = model.to(device=device, dtype=dtype)
-    state = torch.load(w_path, map_location=device)
+    state = torch.load(w_path, map_location=device, weights_only=True)
     model.load_state_dict(state)
     model.eval()
     return model, cfg
@@ -384,7 +306,7 @@ def load_poisson_block(model_dir: str, device: torch.device, dtype: torch.dtype,
     else:
         raise ValueError("unknown poisson model_type")
     model = model.to(device=device, dtype=dtype)
-    state = torch.load(w_path, map_location=device)
+    state = torch.load(w_path, map_location=device, weights_only=True)
     model.load_state_dict(state)
     model.eval()
     return model, cfg, scale
@@ -748,7 +670,8 @@ def plot_error_curve(err: np.ndarray, dt: float, out_path: str, name: str = r"$\
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--seed", type=int, default=1234)
-    p.add_argument("--use_double", action="store_true")
+    p.add_argument("--use_double", action="store_true", default=True)
+    p.add_argument("--single", dest="use_double", action="store_false")
 
     # domain/resolution
     p.add_argument("--L", type=float, default=1.0)  # paper: 1.0
@@ -772,12 +695,13 @@ def main():
     p.add_argument("--forcing_amp", type=float, default=0.1)
 
     # Laplace block
-    p.add_argument("--laplace_runs_dir", type=str, default="runs_laplace2d")
+    checkpoints = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoints")
+    p.add_argument("--laplace_runs_dir", type=str, default="")
     p.add_argument("--laplace_model_dir", type=str, default="")
-    p.add_argument("--laplace_model", type=str, default="diag", choices=["diag", "mlp", "fixed"])
+    p.add_argument("--laplace_model", type=str, default="diag", choices=["diag", "fixed"])
 
     # Poisson block
-    p.add_argument("--poisson_runs_dir", type=str, default="runs_poisson2d")
+    p.add_argument("--poisson_runs_dir", type=str, default="")
     p.add_argument("--poisson_model_dir", type=str, default="")
     p.add_argument("--poisson_model", type=str, default="diag", choices=["diag", "fixed"])
 
@@ -824,12 +748,10 @@ def main():
         print(f"[FORCING] type=fnoeq9 amp={args.forcing_amp} | max|f|={float(f_grid.abs().max().item()):.3e}")
 
     # ---------- load Laplace block ----------
-    lap_dir = args.laplace_model_dir.strip()
-    if lap_dir == "":
-        lap_dir = find_latest_model_dir(args.laplace_runs_dir)
-        print("[INFO] auto-selected latest Laplace2D model_dir:", lap_dir)
-    else:
-        print("[INFO] using Laplace2D model_dir:", lap_dir)
+    lap_dir = args.laplace_model_dir.strip() or (
+        find_latest_model_dir(args.laplace_runs_dir) if args.laplace_runs_dir
+        else os.path.join(checkpoints, "laplace2d_diag"))
+    print("[INFO] Laplace checkpoint:", lap_dir)
 
     lap_model, lap_cfg = load_laplace_block(lap_dir, device, real_dtype, args.laplace_model)
     lap_scale = float(lap_cfg.get("scale", 1.0))
@@ -849,12 +771,10 @@ def main():
     k2_learn_vec_intk = torch.clamp(k2_learn_vec_intk, min=0.0)
 
     # ---------- load Poisson block ----------
-    poi_dir = args.poisson_model_dir.strip()
-    if poi_dir == "":
-        poi_dir = find_latest_model_dir(args.poisson_runs_dir)
-        print("[INFO] auto-selected latest Poisson2D model_dir:", poi_dir)
-    else:
-        print("[INFO] using Poisson2D model_dir:", poi_dir)
+    poi_dir = args.poisson_model_dir.strip() or (
+        find_latest_model_dir(args.poisson_runs_dir) if args.poisson_runs_dir
+        else os.path.join(checkpoints, "poisson2d_diag"))
+    print("[INFO] Poisson checkpoint:", poi_dir)
 
     poi_model, poi_cfg, poi_scale = load_poisson_block(poi_dir, device, real_dtype, args.poisson_model, nonzero_mask=nonzero_mask)
     print("[INFO] Poisson model:", args.poisson_model, "| scale =", poi_scale)
@@ -932,7 +852,9 @@ def main():
     os.makedirs(run_dir, exist_ok=True)
 
     cfg_out: Dict[str, Any] = {
-        "pde": "2D forced incompressible NS (vorticity-streamfunction) on (0,1)^2",
+        "pde": "Forced 2D Navier-Stokes on [0,L)^2",
+        "seed": args.seed,
+        "precision": str(real_dtype),
         "integrator": {
             "macro": "Strang splitting",
             "L_block": "exact Fourier flow for diffusion+forcing",
@@ -941,8 +863,8 @@ def main():
         "equation": [
             "w_t + u·∇w = nu Δw + f(x)",
             "u=(psi_y,-psi_x),  -Δpsi=w",
-            "f(x)=0.1(sin(2π(x1+x2))+cos(2π(x1+x2))) [FNO App.A.3.3]",
-            "w0 ~ N(0, 7^{3/2}(-Δ+49I)^(-2.5)) [FNO App.A.3.3]",
+            "f(x)=A(sin(2π(x1+x2)/L)+cos(2π(x1+x2)/L))" if args.forcing != "none" else "f=0",
+            "initial condition: " + args.ic,
         ],
         "L": float(args.L),
         "N": int(args.N),
@@ -973,7 +895,7 @@ def main():
 
     np.savez(os.path.join(run_dir, "history.npz"), err_omega=err_w)
 
-    # ---- plots you requested ----
+    # Snapshot comparisons use the same initial state in both branches.
     # step=0 alone: 3x1 (learned / reference / error profile)
     plot_step_column_learn_ref_err(
         u_learn=learn_snaps_all[0],

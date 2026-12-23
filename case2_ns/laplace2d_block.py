@@ -1,89 +1,10 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Pretrain the periodic Laplacian block (SI 2.3).
+
+Default: diagonal quadratic energy on a 64 x 64 Fourier grid, cutoff 21.
+Training targets use angular coordinates. The Case II solver applies
+the physical wave numbers on the unit torus to both branches.
 """
-Training script for the 2D Laplacian E-block on the 2D periodic Fourier baseplate (Case Study II).
-
-PDE mechanism being learned:
-    F^θ_Δ(a) ≈ F^ref_Δ(a) = P_b[ Δu ]
-
-Block parameterization (E-block, dissipative):
-    F^θ_Δ(a) = -G ∇_a E^{a,θ}(a),   G = I  (Fourier coefficient metric)
-
-Because the Laplacian is mode-decoupled in the Fourier basis, the energy generator
-is restricted to a diagonal quadratic form:
-
-    E^{a,θ}(a) = (1/2) Σ_k c^θ_k a_k^2   (default: model=diag)
-
-The parameter c^θ ∈ R^K is learned directly from data.  The resulting vector field
-F^θ_Δ(a) = -diag(c^θ) a approximates the exact Laplacian eigenvalues (kfac^2 |k|^2)
-up to a global scale factor.
-
-This script also supports:
-  - model=mlp   : full MLP energy generator (higher capacity, less interpretable)
-  - model=fixed : saves exact analytical Laplacian block without training
-
-Training objective (instantaneous operator matching, Eq. 11):
-    min_{c^θ} E_{a ~ µ_b} [ || -diag(c^θ) a - Δu_coeff(a) ||^2 / scale^2 ]
-
-where the target Δu_coeff(a) = -(k^2 / scale) ⊙ a is normalized by scale ≈ max(k^2)
-to avoid gradient scaling issues.
-
-Stability features:
-  - Best checkpoint tracking: saves the model with the lowest test relative error
-  - Optional early stopping (--early_stop) based on tolerance or no-improvement count
-  - For diag model: learning rate is automatically raised to 5e-2 and weight decay
-    is forced to 0 to improve convergence of the single-vector parameter c^θ
-
-Usage:
-    # Train diagonal E-block (recommended for Case II)
-    python laplace2d_block_2.py --mode train --model diag --N 64 --Kmax 21 \
-        --scale -1 --epochs 80 --use_double
-
-    # Save exact fixed block (no training)
-    python laplace2d_block_2.py --mode save_fixed --N 64 --Kmax 21 --use_double
-
-    # Evaluate a saved block
-    python laplace2d_block_2.py --mode eval --model_dir runs_laplace2d/laplace2d_diag \
-        --model diag --N 64 --Kmax 21 --use_double --vis
-
-Outputs:
-    runs_laplace2d/<run_name>/model_state.pt  — best model weights
-    runs_laplace2d/<run_name>/config.json     — full configuration record
-    runs_laplace2d/<run_name>/history.npz     — training history
-"""
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
-"""
-2D periodic Laplacian (u_xx + u_yy) block trained like your 1D EnergyNet u_xx block.
-
-Key fixes for diag training:
-  - allow auto scaling: if --scale <= 0 => scale = k2_max (≈ 2*Kcut^2)
-  - for diag: default lr boosted (if too small) and weight_decay forced to 0
-  - diag init_scale default = 1.0 (not 1e-3), still random init (not truth)
-  - add diagnostics: print c stats & grad stats
-
-NEW (stability):
-  - always track and save BEST checkpoint (by smallest test_rel_L2)
-  - optional early-stop:
-      * stop if test_rel_L2 <= tol for N consecutive epochs
-      * or stop if no improvement for M epochs
-  - final saved model_state.pt = BEST (not the last drifting epoch)
-  - optional also save the LAST model_state_last.pt
-
-Usage examples:
-  # diag with auto scale (recommended)
-  python laplace2d_block_train_like_1d_fixed_beststop.py --mode train --model diag --N 64 --Kmax 21 \
-      --scale -1 --epochs 80 --use_double
-
-  # mlp
-  python laplace2d_block_train_like_1d_fixed_beststop.py --mode train --model mlp --N 64 --Kmax 21 \
-      --scale -1 --epochs 80 --lr 1e-3 --use_double
-
-  # fixed (exact)
-  python laplace2d_block_train_like_1d_fixed_beststop.py --mode save_fixed --N 64 --Kmax 21 --use_double
-"""
-
 from __future__ import annotations
 import argparse
 import copy
@@ -558,15 +479,8 @@ def train(args) -> str:
         save_run(run_dir, model, cfg, history)
         return run_dir
 
-    # ---- hyperparam adjustments for diag ----
     lr = float(args.lr)
     weight_decay = float(args.weight_decay)
-    if args.model == "diag":
-        if lr < 1e-2:
-            lr = 5e-2
-        if weight_decay != 0.0:
-            weight_decay = 0.0
-        print(f"[TRAIN][diag] using lr={lr:.3e}, weight_decay={weight_decay:.1e}, init={args.diag_init}, init_scale={args.diag_init_scale}")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=args.step_size, gamma=args.gamma)
@@ -674,6 +588,10 @@ def train(args) -> str:
         torch.save(model.state_dict(), last_state_path)
 
     cfg: Dict[str, Any] = {
+        "optimizer": {"name": "AdamW", "lr": lr, "weight_decay": weight_decay,
+                      "step_size": args.step_size, "gamma": args.gamma},
+        "epochs": args.epochs, "batch_size": args.batch_size, "seed": args.seed,
+        "n_train": args.n_train, "n_test": args.n_test,
         "block": "Laplace2D",
         "model": args.model,
         "fft_norm": FFT_NORM,
@@ -810,7 +728,7 @@ def build_parser():
     # train hyperparams
     p.add_argument("--epochs", type=int, default=80)
     p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--weight_decay", type=float, default=1e-4)
+    p.add_argument("--weight_decay", type=float, default=0.0)
     p.add_argument("--grad_clip", type=float, default=0.0)
     p.add_argument("--step_size", type=int, default=40)
     p.add_argument("--gamma", type=float, default=0.3)
@@ -827,7 +745,7 @@ def build_parser():
                    help="if test_rel_L2 <= tol, count as good epoch")
     p.add_argument("--early_stop_patience", type=int, default=5,
                    help="stop after this many consecutive good epochs")
-    p.add_argument("--early_stop_patience_no_improve", type=int, default=30,
+    p.add_argument("--early_stop_patience_no_improve", type=int, default=0,
                    help="stop if no improvement for this many epochs (0 disables)")
     p.add_argument("--best_eps", type=float, default=0.0,
                    help="treat improvement only if rel decreases by at least eps (avoid tiny numeric flips)")

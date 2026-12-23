@@ -4,12 +4,16 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/)
 
-Official implementation for Case Studies I and II of the paper:
+Official implementation for Case Studies I–IV of the paper:
 
 > **LegONet: Plug-and-Play Structure-Preserving Neural Operator Blocks for Compositional PDE Learning**  
 > Jiahao Zhang, Yueqi Wang, Guang Lin  
 > Department of Mathematics, Purdue University  
 > Correspondence: guanglin@purdue.edu
+
+Additional data and new weights will be released after acceptance. Some scripts require them for full reproduction.
+
+The instructions below primarily cover Cases I and II. The Case III and IV folders contain training and solver code.
 
 ---
 
