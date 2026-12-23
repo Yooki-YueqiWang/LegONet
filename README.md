@@ -13,7 +13,7 @@ Official implementation for Case Studies I–IV of the paper:
 
 Additional data and new weights will be released after acceptance. Some scripts require them for full reproduction.
 
-The instructions below primarily cover Cases I and II. The Case III and IV folders contain training and solver code.
+The sections below describe Cases I–IV. See the availability notes for the additional inputs needed by Cases III and IV.
 
 ---
 
@@ -241,6 +241,93 @@ case2_ns/runs_poisson2d/poisson2d_diag/model_state.pt
 case2_ns/runs_poisson2d/poisson2d_diag/config.json
 ```
 Then run the NS rollout directly — both blocks will be auto-selected by `find_latest_model_dir()`.
+
+---
+
+## Case Study III — 3D Swift–Hohenberg (Periodic)
+
+**Equation:**
+```
+u_t = -(k_0^2 + Δ)^2 u - μu - u^3,    x ∈ [0, 2π)^3
+```
+μ = 0.6, k_0 = 6, Δt = 5e-4, T = 30 (default).
+
+**Baseplate:** 3D periodic Fourier, N = 64, K_max = 21, with 2/3 dealiasing.
+**Structure operators:** The learned diagonal Laplacian block constructs the linear Swift–Hohenberg operator.
+
+### Step 1 — Train the 3D Laplacian E-block
+
+```bash
+cd case3_swift_hohenberg
+python laplace3d_block.py --out_dir runs_laplace3d/laplace3d_diag
+```
+
+The script trains on generated Fourier coefficients and saves `model_state.pt` and `config.json`. Choose a new output directory if `model_state.pt` already exists.
+
+### Step 2 — Run the Swift–Hohenberg comparison
+
+```bash
+python solve_swift_hohenberg.py --laplace_model_dir runs_laplace3d/laplace3d_diag
+```
+
+The solver compares exact and learned operators from the same initial fields, using an in-distribution prior and two out-of-distribution priors.
+
+**Outputs** are saved under `runs_swift_hohenberg3d_periodic_compare/`: `config.json`, `history_all.npz`, and `error_curve_u_ood.png` (relative L2 error over time).
+
+**Command-line options** (key flags for `solve_swift_hohenberg.py`):
+
+| Option | Description |
+| --- | --- |
+| `--N`, `--Kmax` | Grid size and Fourier cutoff (defaults: 64 and 21). |
+| `--mu`, `--k0` | Equation parameters (defaults: 0.6 and 6). |
+| `--dt`, `--n_steps` | Time step and number of steps (defaults: 5e-4 and 60000). |
+| `--laplace_model_dir` | Directory containing the learned Laplacian checkpoint and configuration. |
+| `--id_mode` | Select the in-distribution prior. |
+
+**Availability:** The Laplacian checkpoint can be trained from generated Fourier coefficients as above. Additional weights will be released after acceptance.
+
+---
+
+## Case Study IV — 2D Effective Diffusion (Periodic)
+
+This case compares a learned effective flux with a tabulated reference in a two-dimensional periodic reaction–diffusion equation.
+
+**Equation:**
+
+```
+u_t = 0.01 div(q(∇u)) + u(1 - u^2),   x ∈ [0, 2π)^2
+```
+
+**Baseplate:** 2D periodic Fourier; the default comparison uses a finer-grid tabulated reference.
+**Structure operators:** A learned scalar potential supplies the flux through its gradient; the reference uses tabulated flux values.
+
+**Availability:** Training requires `data/cell_train_50.npz`; the reference requires `data/reference97.npz`. Additional data and new weights will be released after acceptance.
+
+### Step 1 — Train the potential E-block
+
+```bash
+cd case4_effective_diffusion
+python block.py --train
+```
+
+Training saves a potential checkpoint at `runs_cell/potential.pt`. The input files above must be placed under `case4_effective_diffusion/data/` first.
+
+### Step 2 — Run the effective-diffusion comparison
+
+```bash
+python solve_effective_diffusion.py --checkpoint runs_cell/potential.pt
+```
+
+The solver compares the learned potential with a finer-grid tabulated reference. It saves times, relative L2 errors, prediction and reference fields, and time steps in `runs_cell/short.npz` (or `runs_cell/long.npz` with `--long`).
+
+**Command-line options** (key flags for `solve_effective_diffusion.py`):
+
+| Option | Description |
+| --- | --- |
+| `--checkpoint` | Path to the learned potential checkpoint. |
+| `--long` | Use the larger, longer comparison setup. |
+| `--steps` | Override the number of time steps. |
+| `--output` | Path for the saved comparison `.npz` file. |
 
 ---
 
